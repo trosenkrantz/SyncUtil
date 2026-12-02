@@ -16,6 +16,7 @@ It supports Java 8 and newer.
 - Define priority of tasks
 - Monitor update rates of objects in sliding windows.
 - Orchestrate events in synchronised windows with inactivity fallbacks.
+- Coalesce updates keyed by ID into a latest-wins buffer with serialized push delivery on a caller-supplied executor
 - OSGi support
 
 
@@ -94,4 +95,15 @@ monitor.subscribe(id -> System.out.println("Update for: " + id));
 
 monitor.recordUpdate("my-object");
 double rate = monitor.getAverageUpdateRateById("my-object");
+```
+
+### Coalescing Buffer
+Use [`CoalescingBuffer`](src/main/java/com/github/trosenkrantz/sync/util/concurrency/CoalescingBuffer.java) for a latest-wins buffer keyed by ID. Producers `put`/`putAll` without blocking; updates overwrite pending ones; the consumer receives coalesced batches, serialized (never concurrent), on a caller-supplied `Executor`, with no lost updates:
+```Java
+CoalescingBuffer<String, Object> buffer = new CoalescingBuffer<>(executor, batch -> {
+    batch.forEach((id, latest) -> process(id, latest)); // only newest per ID
+});
+buffer.put("id-1", update);          // or buffer.putAll(mapOfUpdates)
+// ...
+buffer.close();                      // flush pending; does not shut down executor
 ```
