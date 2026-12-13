@@ -3,21 +3,21 @@ Utility for synchronisation in Java.
 It supports Java 8 and newer.
 
 ## Capabilities
-- Only run a `Runnable` once despite calling it from multiple threads simultaneously
-  - Dynamically decide which `Runnable` to run
-  - Suspend / resume
-- Drive execution of tasks
-  - Both synchronous and asynchronous tasks
-  - Listen to execution updates
-  - Dynamically throttle max number of simultaneous tasks
-  - Suspend / resume
-  - Define task dependencies
-- Repeat tasks
-- Define priority of tasks
+- Only run a `Runnable` once despite calling it from multiple threads simultaneously.
+  - Dynamically decide which `Runnable` to run.
+  - Suspend / resume.
+- Drive execution of tasks.
+  - Both synchronous and asynchronous tasks.
+  - Listen to execution updates.
+  - Dynamically throttle max number of simultaneous tasks.
+  - Suspend / resume.
+  - Define task dependencies.
+- Repeat tasks.
+- Define priority of tasks.
 - Monitor update rates of objects in sliding windows.
 - Orchestrate events in synchronised windows with inactivity fallbacks.
-- Coalesce updates keyed by ID into a latest-wins buffer with serialized push delivery on a caller-supplied executor
-- OSGi support
+- Coalesce updates keyed by ID into a latest-wins buffer with serialised push delivery on a caller-supplied executor.
+- OSGi support.
 
 
 ## Getting Started
@@ -98,12 +98,14 @@ double rate = monitor.getAverageUpdateRateById("my-object");
 ```
 
 ### Coalescing Buffer
-Use [`CoalescingBuffer`](src/main/java/com/github/trosenkrantz/sync/util/concurrency/CoalescingBuffer.java) for a latest-wins buffer keyed by ID. Producers `put`/`putAll` without blocking; updates overwrite pending ones; the consumer receives coalesced batches, serialized (never concurrent), on a caller-supplied `Executor`, with no lost updates:
+Use [`CoalescingBuffer`](src/main/java/com/github/trosenkrantz/sync/util/concurrency/CoalescingBuffer.java) for a latest-wins buffer keyed by ID. Producers `put`/`putAll` without blocking; updates overwrite pending ones; the consumer receives coalesced batches, serialised (never concurrent), on a caller-supplied `Executor`, with no lost updates:
 ```Java
 CoalescingBuffer<String, Object> buffer = new CoalescingBuffer<>(executor, batch -> {
     batch.forEach((id, latest) -> process(id, latest)); // only newest per ID
-});
+}, 100); // at most 100 updates per batch, oldest first
 buffer.put("id-1", update);          // or buffer.putAll(mapOfUpdates)
-// ...
-buffer.close();                      // flush pending; does not shut down executor
+
+// Optional throttling: requires a ScheduledExecutorService and a minimum interval between consumer calls.
+CoalescingBuffer<String, Object> throttled = new CoalescingBuffer<>(
+        scheduledExecutor, batch -> process(batch), 100, Duration.ofMillis(50));
 ```

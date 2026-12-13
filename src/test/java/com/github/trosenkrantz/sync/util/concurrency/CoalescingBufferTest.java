@@ -2,9 +2,12 @@ package com.github.trosenkrantz.sync.util.concurrency;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,10 +16,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class CoalescingBufferTest {
 
@@ -95,7 +105,52 @@ class CoalescingBufferTest {
     }
 
     @Test
-    void serializedEvenOnMultiThreadExecutor() throws InterruptedException {
+    void maxBatchSizeSplitsOldestFirst() {
+        final ManualExecutor executor = new ManualExecutor();
+        final List<Map<String, String>> batches = new ArrayList<>();
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add, 2);
+
+        buffer.put("a", "1");
+        buffer.put("b", "2");
+        buffer.put("c", "3");
+        executor.runAll();
+
+        assertEquals(2, batches.size());
+        assertEquals(Arrays.asList("a", "b"), new ArrayList<>(batches.get(0).keySet()));
+        assertEquals(Collections.singletonList("c"), new ArrayList<>(batches.get(1).keySet()));
+    }
+
+    @Test
+    void minimumIntervalDelaysNextConsumerCall() {
+        final ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        final List<Long> delays = new ArrayList<>();
+        final Deque<Runnable> tasks = new ArrayDeque<>();
+        when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            delays.add(invocation.getArgument(1));
+            tasks.add(invocation.getArgument(0));
+            return null;
+        });
+
+        final List<Map<String, String>> batches = new ArrayList<>();
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add, 10, Duration.ofSeconds(10));
+
+        buffer.put("a", "1");
+        assertEquals(1, tasks.size());
+        assertEquals(Long.valueOf(0), delays.get(0)); // first call is immediate
+        tasks.poll().run();
+        assertEquals(1, batches.size());
+
+        buffer.put("b", "2"); // right after a call -> must wait
+        assertEquals(1, tasks.size()); // the previous task was polled; one new task is scheduled
+        assertEquals(2, delays.size());
+        assertTrue(delays.get(1) > 0 && delays.get(1) <= 10_000);
+
+        tasks.poll().run();
+        assertEquals(2, batches.size());
+    }
+
+    @Test
+    void serialisedEvenOnMultiThreadExecutor() throws InterruptedException {
         final ExecutorService executor = Executors.newFixedThreadPool(4); // NOT single-threaded on purpose
         try {
             final AtomicInteger concurrent = new AtomicInteger();
@@ -124,12 +179,6 @@ class CoalescingBufferTest {
         }
     }
 
-    private static String lastValue(final List<Map<String, String>> batches, final String key) {
-        String value = null;
-        for (final Map<String, String> b : batches) { if (b.containsKey(key)) value = b.get(key); }
-        return value;
-    }
-
     @Test
     void producerDuringConsumerNotLost() throws InterruptedException {
         final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -143,11 +192,16 @@ class CoalescingBufferTest {
                 batches.add(batch);
                 if (batches.size() == 1) {
                     inConsumer.countDown();
-                    try { release.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
                 } else {
                     second.countDown();
                 }
             });
+
             buffer.put("a", "1");
             assertTrue(inConsumer.await(5, TimeUnit.SECONDS));
 
@@ -162,45 +216,33 @@ class CoalescingBufferTest {
     }
 
     @Test
-    void consumerExceptionDoesNotBreakScheduling() {
+    void consumerExceptionPropagatesAndSchedulingContinues() {
         final ManualExecutor executor = new ManualExecutor();
         final List<Map<String, String>> ok = new ArrayList<>();
-        final List<Throwable> errors = new ArrayList<>();
-
         final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batch -> {
             if (batch.containsKey("boom")) throw new RuntimeException("boom");
             ok.add(batch);
         });
-        buffer.setErrorHandler(errors::add);
 
         buffer.put("boom", "x");
-        executor.runAll();
-        buffer.put("a", "1"); // still works after consumer threw
-        executor.runAll();
+        assertThrows(RuntimeException.class, executor::runAll);
 
-        assertEquals(1, errors.size());
-        assertEquals("boom", errors.get(0).getMessage());
+        buffer.put("a", "1"); // still works after the consumer threw
+        executor.runAll();
         assertEquals(Collections.singletonMap("a", "1"), ok.get(0));
     }
 
     @Test
-    void closeFlushesPendingAndRejectsPuts() {
-        final ManualExecutor executor = new ManualExecutor();
-        final List<Map<String, String>> batches = new ArrayList<>();
-        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add);
-
-        buffer.put("a", "1");
-        buffer.close();
-        executor.runAll();
-
-        assertEquals(Collections.singletonMap("a", "1"), batches.get(0));
-        assertTrue(buffer.isClosed());
-        assertThrows(IllegalStateException.class, () -> buffer.put("b", "2"));
+    void nullIdRejected() {
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(Runnable::run, batch -> { });
+        assertThrows(NullPointerException.class, () -> buffer.put(null, "x"));
     }
 
-    @Test
-    void nullIdRejected() {
-        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(r -> r.run(), b -> { });
-        assertThrows(NullPointerException.class, () -> buffer.put(null, "x"));
+    private static String lastValue(final List<Map<String, String>> batches, final String key) {
+        String value = null;
+        for (final Map<String, String> batch : batches) {
+            if (batch.containsKey(key)) value = batch.get(key);
+        }
+        return value;
     }
 }
