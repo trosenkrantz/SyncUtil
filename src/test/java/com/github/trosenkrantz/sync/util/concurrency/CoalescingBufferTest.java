@@ -11,12 +11,11 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -26,17 +25,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class CoalescingBufferTest {
-
-    /** Collects tasks; runs them manually. */
-    private static final class ManualExecutor implements Executor {
-        final Queue<Runnable> tasks = new ArrayDeque<>();
-        @Override public void execute(final Runnable command) { tasks.add(command); }
-        void runAll() { Runnable r; while ((r = tasks.poll()) != null) r.run(); }
-    }
-
     @Test
     void immediateSingleUpdate() {
         final ManualExecutor executor = new ManualExecutor();
@@ -143,10 +135,24 @@ class CoalescingBufferTest {
         buffer.put("b", "2"); // right after a call -> must wait
         assertEquals(1, tasks.size()); // the previous task was polled; one new task is scheduled
         assertEquals(2, delays.size());
-        assertTrue(delays.get(1) > 0 && delays.get(1) <= 10_000);
+        assertTrue(delays.get(1) > 0 && delays.get(1) <= Duration.ofSeconds(10).toNanos());
 
         tasks.poll().run();
         assertEquals(2, batches.size());
+    }
+
+    @Test
+    void shutdownCancelsScheduledDeliveryAndRejectsPuts() {
+        final ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        final ScheduledFuture<?> future = mock(ScheduledFuture.class);
+        when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
+
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batch -> { }, 10, Duration.ofMillis(50));
+        buffer.put("a", "1");
+        buffer.shutdown();
+
+        verify(future).cancel(false);
+        assertThrows(IllegalStateException.class, () -> buffer.put("b", "2"));
     }
 
     @Test

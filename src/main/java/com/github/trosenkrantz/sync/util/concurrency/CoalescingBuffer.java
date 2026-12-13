@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -36,6 +37,7 @@ import java.util.function.Consumer;
  * <p>
  * Delivery runs on the supplied executor.
  * The executor is supplied and owned by the caller and is never shut down by this class.
+ * Call {@link #shutdown()} to cancel a scheduled delivery and stop further deliveries.
  * Slow consumers naturally produce larger, more coalesced batches.
  * {@code maxBatchSize} bounds the consumer batch.
  * An optional minimum interval between consumer calls throttles the consumer.
@@ -49,6 +51,9 @@ public class CoalescingBuffer<ID, T> {
     private final LinkedHashMap<ID, T> pending = new LinkedHashMap<>();
 
     private boolean scheduled = false;
+    private boolean shutdown = false;
+    private ScheduledFuture<?> future;
+    private long triggerGeneration = 0;
     private long lastConsumerStartNanos;
 
     /**
@@ -97,10 +102,12 @@ public class CoalescingBuffer<ID, T> {
      * Adds or overwrites an update for {@code id} and schedules delivery.
      * @param id update key (non-null)
      * @param value newest value for {@code id} (nullable)
+     * @throws IllegalStateException if {@link #shutdown()} has been called
      */
     public void put(final ID id, final T value) {
         Objects.requireNonNull(id, "id");
         synchronized (this) {
+            ensureActive();
             pending.put(id, value);
         }
         trigger();
@@ -109,6 +116,7 @@ public class CoalescingBuffer<ID, T> {
     /**
      * Adds or overwrites updates for many keys atomically and schedules delivery.
      * @param updates updates to apply (keys non-null)
+     * @throws IllegalStateException if {@link #shutdown()} has been called
      */
     public void putAll(final Map<? extends ID, ? extends T> updates) {
         Objects.requireNonNull(updates, "updates");
@@ -116,16 +124,33 @@ public class CoalescingBuffer<ID, T> {
             Objects.requireNonNull(entry.getKey(), "id");
         }
         synchronized (this) {
+            ensureActive();
             pending.putAll(updates);
         }
         trigger();
     }
 
     /** Returns number of distinct keys currently pending (not yet delivered). */
-    public int size() {
+    public synchronized int size() {
+        return pending.size();
+    }
+
+    /**
+     * Cancels a scheduled delivery and prevents further deliveries.
+     * Pending updates are kept but no longer delivered.
+     */
+    public void shutdown() {
+        final ScheduledFuture<?> scheduledFuture;
         synchronized (this) {
-            return pending.size();
+            if (shutdown) return;
+            shutdown = true;
+            scheduledFuture = future;
         }
+        if (scheduledFuture != null) scheduledFuture.cancel(false);
+    }
+
+    private void ensureActive() {
+        if (shutdown) throw new IllegalStateException("CoalescingBuffer is shut down");
     }
 
     private static int requirePositive(final int value, final String name) {
@@ -133,17 +158,23 @@ public class CoalescingBuffer<ID, T> {
         return value;
     }
 
-    @SuppressWarnings("FutureReturnValueIgnored") // the returned future is not needed; delivery is best-effort
     private void trigger() {
-        final long delayMillis;
+        final long delayNanos;
+        final long generation;
         synchronized (this) {
-            if (scheduled || pending.isEmpty()) return;
+            if (shutdown || scheduled || pending.isEmpty()) return;
             scheduled = true;
-            delayMillis = computeDelayMillis();
+            generation = ++triggerGeneration;
+            delayNanos = computeDelayNanos();
         }
         try {
             if (scheduler != null) {
-                scheduler.schedule(this::drainAndDeliver, delayMillis, TimeUnit.MILLISECONDS);
+                final ScheduledFuture<?> scheduledFuture = scheduler.schedule(this::drainAndDeliver, delayNanos, TimeUnit.NANOSECONDS);
+                synchronized (this) {
+                    if (generation == triggerGeneration) { // a faster delivery may already have scheduled the next one
+                        future = scheduledFuture;
+                    }
+                }
             } else {
                 executor.execute(this::drainAndDeliver);
             }
@@ -155,11 +186,9 @@ public class CoalescingBuffer<ID, T> {
         }
     }
 
-    private long computeDelayMillis() {
+    private long computeDelayNanos() {
         if (minIntervalNanos <= 0) return 0;
-        final long remainingNanos = minIntervalNanos - (System.nanoTime() - lastConsumerStartNanos);
-        if (remainingNanos <= 0) return 0;
-        return (remainingNanos + 999_999L) / 1_000_000L;
+        return Math.max(0, minIntervalNanos - (System.nanoTime() - lastConsumerStartNanos));
     }
 
     private void drainAndDeliver() {

@@ -100,12 +100,8 @@ double rate = monitor.getAverageUpdateRateById("my-object");
 ### Coalescing Buffer
 Use [`CoalescingBuffer`](src/main/java/com/github/trosenkrantz/sync/util/concurrency/CoalescingBuffer.java) for a latest-wins buffer keyed by ID. Producers `put`/`putAll` without blocking; updates overwrite pending ones; the consumer receives coalesced batches, serialised (never concurrent), on a caller-supplied `Executor`, with no lost updates:
 ```Java
-CoalescingBuffer<String, Object> buffer = new CoalescingBuffer<>(executor, batch -> {
-    batch.forEach((id, latest) -> process(id, latest)); // only newest per ID
-}, 100); // at most 100 updates per batch, oldest first
+CoalescingBuffer<String, Object> buffer = new CoalescingBuffer<>(
+        scheduledExecutor, batch -> batch.forEach((id, latest) -> process(id, latest)),
+        100, Duration.ofMillis(50)); // 100 = max batch size, 50 ms = min interval between consumer calls
 buffer.put("id-1", update);          // or buffer.putAll(mapOfUpdates)
-
-// Optional throttling: requires a ScheduledExecutorService and a minimum interval between consumer calls.
-CoalescingBuffer<String, Object> throttled = new CoalescingBuffer<>(
-        scheduledExecutor, batch -> process(batch), 100, Duration.ofMillis(50));
 ```
