@@ -12,12 +12,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -25,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -35,12 +38,15 @@ class CoalescingBufferTest {
         final List<Map<String, String>> batches = new ArrayList<>();
         final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add);
 
+        assertEquals(0, buffer.size());
         buffer.put("a", "1");
+        assertEquals(1, buffer.size());
         assertEquals(1, executor.tasks.size()); // scheduled once
 
         executor.runAll();
         assertEquals(1, batches.size());
         assertEquals(Collections.singletonMap("a", "1"), batches.get(0));
+        assertEquals(0, buffer.size());
     }
 
     @Test
@@ -250,5 +256,144 @@ class CoalescingBufferTest {
             if (batch.containsKey(key)) value = batch.get(key);
         }
         return value;
+    }
+
+@Test
+    void negativeMinIntervalRejected() {
+        final ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        assertThrows(IllegalArgumentException.class, () ->
+                new CoalescingBuffer<>(executor, batch -> { }, 1, Duration.ofMillis(-1)));
+    }
+
+    @Test
+    void invalidMaxBatchSizeRejected() {
+        final ManualExecutor executor = new ManualExecutor();
+        assertThrows(IllegalArgumentException.class, () -> new CoalescingBuffer<>(executor, batch -> { }, 0));
+    }
+
+    @Test
+    void shutdownIsIdempotentAndFutureIsNullWhenNotScheduled() {
+        final ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        final ScheduledFuture<?> future = mock(ScheduledFuture.class);
+        when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> future);
+
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batch -> { }, 10, Duration.ofMillis(50));
+        buffer.shutdown(); // no scheduled future -> cancel branch not taken
+        buffer.shutdown(); // already shut down -> early return
+        assertThrows(IllegalStateException.class, () -> buffer.putAll(Collections.singletonMap("a", "1")));
+        verify(future, never()).cancel(false);
+    }
+
+    @Test
+    void triggerReturnsEarlyWhenAlreadyScheduled() {
+        final ManualExecutor executor = new ManualExecutor();
+        final List<Map<String, String>> batches = new ArrayList<>();
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add);
+        buffer.put("a", "1");
+        assertEquals(1, executor.tasks.size());
+        buffer.put("b", "2"); // pending not empty but already scheduled -> early return
+        assertEquals(1, executor.tasks.size());
+        executor.runAll();
+        assertEquals(1, batches.size());
+        assertEquals("2", batches.get(0).get("b"));
+    }
+
+    @Test
+    void triggerReturnsEarlyWhenShutDownDuringQueuedDelivery() {
+        final ManualExecutor executor = new ManualExecutor();
+        final List<Map<String, String>> batches = new ArrayList<>();
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add);
+
+        buffer.put("a", "1"); // queued in manual executor
+        buffer.shutdown();    // cannot cancel a plain Executor task
+        executor.runAll();    // drainAndDeliver runs, then trigger() sees shutdown
+
+        assertEquals(1, batches.size());
+        assertEquals(Collections.singletonMap("a", "1"), batches.get(0));
+    }
+
+    @Test
+    void executorRejectionKeepsPendingAndRetries() {
+        final AtomicBoolean reject = new AtomicBoolean(true);
+        final List<Map<String, String>> batches = new ArrayList<>();
+        final Executor executor = command -> {
+            if (reject.get()) throw new java.util.concurrent.RejectedExecutionException("nope");
+            command.run();
+        };
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add);
+
+        assertThrows(java.util.concurrent.RejectedExecutionException.class, () -> buffer.put("a", "1"));
+        assertEquals(1, buffer.size()); // kept
+
+        reject.set(false);
+        buffer.put("b", "2"); // retries
+        assertEquals(1, batches.size());
+        assertEquals("1", batches.get(0).get("a"));
+        assertEquals("2", batches.get(0).get("b"));
+        assertEquals(0, buffer.size());
+    }
+
+    @Test
+    void generationGuardSkipsStaleFuture() throws Exception {
+        final CountDownLatch scheduleCalled = new CountDownLatch(1);
+        final CountDownLatch allowScheduleReturn = new CountDownLatch(1);
+        final ScheduledFuture<?> future = mock(ScheduledFuture.class);
+
+        final ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
+        when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> {
+            scheduleCalled.countDown();
+            allowScheduleReturn.await(5, TimeUnit.SECONDS);
+            return future;
+        });
+
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batch -> { }, 10, Duration.ZERO);
+
+        final Thread thread = new Thread(() -> buffer.put("a", "1"));
+        thread.start();
+        assertTrue(scheduleCalled.await(5, TimeUnit.SECONDS));
+
+        // While trigger() is blocked after schedule() returned value is not yet stored,
+        // simulate a faster next generation and a shutdown that sets+clears the future.
+        final java.lang.reflect.Field generationField = CoalescingBuffer.class.getDeclaredField("triggerGeneration");
+        generationField.setAccessible(true);
+        final java.lang.reflect.Field futureField = CoalescingBuffer.class.getDeclaredField("future");
+        futureField.setAccessible(true);
+        final java.lang.reflect.Field shutdownField = CoalescingBuffer.class.getDeclaredField("shutdown");
+        shutdownField.setAccessible(true);
+        synchronized (buffer) {
+            generationField.setLong(buffer, generationField.getLong(buffer) + 1);
+            futureField.set(buffer, null);
+            shutdownField.setBoolean(buffer, true); // also prevents later trigger side effects
+        }
+
+        allowScheduleReturn.countDown();
+        thread.join(5000);
+
+        // stale future must not have been stored
+        synchronized (buffer) {
+            assertEquals(null, futureField.get(buffer));
+        }
+        verify(future, never()).cancel(false);
+    }
+
+    @Test
+    void drainSkipsEmptyBatchWhenItemsRemoved() throws Exception {
+        final ManualExecutor executor = new ManualExecutor();
+        final List<Map<String, String>> batches = new ArrayList<>();
+        final CoalescingBuffer<String, String> buffer = new CoalescingBuffer<>(executor, batches::add);
+
+        buffer.put("a", "1");
+        final Runnable task = executor.tasks.poll();
+
+        // Clear pending under lock so drainAndDeliver sees an empty batch.
+        final java.lang.reflect.Field pendingField = CoalescingBuffer.class.getDeclaredField("pending");
+        pendingField.setAccessible(true);
+        synchronized (buffer) {
+            ((Map<?, ?>) pendingField.get(buffer)).clear();
+        }
+
+        task.run();
+        assertTrue(batches.isEmpty());
+        assertEquals(0, buffer.size());
     }
 }
