@@ -3,20 +3,21 @@ Utility for synchronisation in Java.
 It supports Java 8 and newer.
 
 ## Capabilities
-- Only run a `Runnable` once despite calling it from multiple threads simultaneously
-  - Dynamically decide which `Runnable` to run
-  - Suspend / resume
-- Drive execution of tasks
-  - Both synchronous and asynchronous tasks
-  - Listen to execution updates
-  - Dynamically throttle max number of simultaneous tasks
-  - Suspend / resume
-  - Define task dependencies
-- Repeat tasks
-- Define priority of tasks
+- Only run a `Runnable` once despite calling it from multiple threads simultaneously.
+  - Dynamically decide which `Runnable` to run.
+  - Suspend / resume.
+- Drive execution of tasks.
+  - Both synchronous and asynchronous tasks.
+  - Listen to execution updates.
+  - Dynamically throttle max number of simultaneous tasks.
+  - Suspend / resume.
+  - Define task dependencies.
+- Repeat tasks.
+- Define priority of tasks.
 - Monitor update rates of objects in sliding windows.
 - Orchestrate events in synchronised windows with inactivity fallbacks.
-- OSGi support
+- Coalesce updates keyed by ID into a latest-wins buffer with serialised push delivery on a caller-supplied executor.
+- OSGi support.
 
 
 ## Getting Started
@@ -94,4 +95,13 @@ monitor.subscribe(id -> System.out.println("Update for: " + id));
 
 monitor.recordUpdate("my-object");
 double rate = monitor.getAverageUpdateRateById("my-object");
+```
+
+### Coalescing Buffer
+Use [`CoalescingBuffer`](src/main/java/com/github/trosenkrantz/sync/util/concurrency/CoalescingBuffer.java) for a latest-wins buffer keyed by ID. Producers `put`/`putAll` without blocking; updates overwrite pending ones; the consumer receives coalesced batches, serialised (never concurrent), on a caller-supplied `Executor`, with no lost updates:
+```Java
+CoalescingBuffer<String, Object> buffer = new CoalescingBuffer<>(
+        scheduledExecutor, batch -> batch.forEach((id, latest) -> process(id, latest)),
+        100, Duration.ofMillis(50)); // 100 = max batch size, 50 ms = min interval between consumer calls
+buffer.put("id-1", update);          // or buffer.putAll(mapOfUpdates)
 ```
